@@ -145,11 +145,32 @@ describe('writing', () => {
     expect(room.plan.map((e) => e.playerId).sort()).toEqual(['p0', 'p1']);
   });
 
-  it('ignores absent players when deciding everyone is done', () => {
+  it('does NOT end early just because other players are away (a backgrounded phone keeps its time)', () => {
     const { room } = started();
-    const ctx = { rng: seeded(), isPresent: (p) => p.id !== 'p3' };
-    for (const id of ['p0', 'p1', 'p2']) E.submitStatements(room, id, items(), 5, ctx);
+    const ctx = { rng: seeded(), isPresent: (p) => p.id === 'p0' };
+    E.submitStatements(room, 'p0', items(), 5, ctx);
+    expect(room.phase).toBe('writing');
+    E.tick(room, 90_000, ctx);
     expect(room.phase).toBe('explain');
+  });
+
+  it('ends early when the last non-writer is kicked', () => {
+    const { room, ctx } = started();
+    for (const id of ['p0', 'p1', 'p2']) E.submitStatements(room, id, items(), 5, ctx);
+    expect(room.phase).toBe('writing');
+    E.kick(room, 'p0', 'p3', 6, ctx);
+    expect(room.phase).toBe('explain');
+  });
+
+  it('a player who joins late (allowLate) can still write during the writing phase', () => {
+    const { room, ctx } = started();
+    room.settings.allowLate = true;
+    E.addPlayer(room, { id: 'late', tokenHash: 'x', name: 'Late' }, ctx);
+    for (const id of ['p0', 'p1', 'p2', 'p3']) E.submitStatements(room, id, items(), 5, ctx);
+    expect(room.phase).toBe('writing'); // still waiting on the late joiner
+    E.submitStatements(room, 'late', items('late'), 6, ctx);
+    expect(room.phase).toBe('explain');
+    expect(room.plan.some((e) => e.playerId === 'late')).toBe(true);
   });
 
   it('ends the game if nobody wrote anything', () => {
@@ -280,6 +301,7 @@ describe('a turn', () => {
     const { room } = started();
     const ctx = { rng: seeded(), isPresent: (p) => p.id !== 'p3' && p.id !== 'p2' };
     for (const p of room.players) if (p.id !== 'p2' && p.id !== 'p3') E.submitStatements(room, p.id, items(), 1, ctx);
+    E.tick(room, 90_000, ctx); // the two absent players never wrote
     expect(room.phase).toBe('explain');
     // the next presenter may be blue; whichever the case, voters are present only
     runToDecide(room, ctx);
@@ -287,18 +309,36 @@ describe('a turn', () => {
     expect(voters.every((id) => id !== 'p2' && id !== 'p3')).toBe(true);
   });
 
-  it('auto-advances reveal into the next turn, skipping absent presenters', () => {
-    const { room } = started();
-    const present = { p0: true, p1: true, p2: true, p3: true };
-    const ctx = { rng: seeded(3), isPresent: (p) => present[p.id] };
+  it('an absent presenter is replaced by a present teammate so turn counts stay equal', () => {
+    const { room } = started({ names: ['a', 'b', 'c', 'd', 'e', 'f'], teams: ['red', 'red', 'red', 'blue', 'blue', 'blue'] });
+    const present = {};
+    const ctx = { rng: seeded(3), isPresent: (p) => present[p.id] !== false };
     everyoneWrites(room, 1, ctx);
-    const second = room.plan[1].playerId;
-    present[second] = false;
+    const second = room.plan[1]; // a blue presenter
+    present[second.playerId] = false;
+    const before = room.plan.filter((e) => e.team === 'blue').length;
     runToDecide(room, ctx);
-    E.tick(room, room.deadline, ctx); // -> reveal
-    E.tick(room, room.deadline, ctx); // -> next turn
-    expect(room.turnIndex).toBe(2);
-    expect(room.skipped.some((s) => s.playerId === second && s.reason === 'absent')).toBe(true);
+    E.tick(room, room.deadline, ctx); // decide -> reveal
+    E.tick(room, room.deadline, ctx); // reveal -> next turn (the blue one)
+    expect(room.turnIndex).toBe(1);
+    expect(room.turn.team).toBe('blue');
+    expect(room.turn.playerId).not.toBe(second.playerId);
+    expect(room.plan.filter((e) => e.team === 'blue')).toHaveLength(before);
+    expect(room.skipped.find((s) => s.reason === 'substituted')).toMatchObject({ playerId: second.playerId });
+    // the stand-in is not asked to repeat a statement already planned for them
+    const standIn = room.plan[1];
+    expect(room.plan.filter((e) => e.playerId === standIn.playerId && e.stmtIdx === standIn.stmtIdx)).toHaveLength(1);
+  });
+
+  it('skips the turn when nobody on that team can step in', () => {
+    const { room } = started({ names: ['a', 'b'], teams: ['red', 'blue'] });
+    const present = { p1: false };
+    const ctx = { rng: seeded(3), isPresent: (p) => present[p.id] !== false };
+    everyoneWrites(room, 1, ctx); // plan: red p0, blue p1
+    runToDecide(room, ctx);
+    E.tick(room, room.deadline, ctx);
+    E.tick(room, room.deadline, ctx); // blue's turn: p1 is away, no teammate
+    expect(room.skipped.some((s) => s.playerId === 'p1' && s.reason === 'absent')).toBe(true);
   });
 });
 
@@ -356,8 +396,8 @@ describe('end of game and tie-break', () => {
   });
 
   it('tie-break: opposing team guesses right -> they win', () => {
-    for (const team of ['red', 'blue']) {
-      const { room, ctx } = started({ names: ['a', 'b'], teams: ['red', 'blue'] });
+    for (const seed of [1, 2, 3, 4]) { // different seeds exercise both possible tie-break teams
+      const { room, ctx } = started({ names: ['a', 'b'], teams: ['red', 'blue'], ctx: { rng: seeded(seed) } });
       everyoneWrites(room, 1, ctx);
       // everyone wrong in main rounds -> 0-0
       let guard = 0;
@@ -379,7 +419,6 @@ describe('end of game and tie-break', () => {
       expect(room.winner).toBe(E.other(t.team));
       E.tick(room, room.deadline, ctx);
       expect(room.phase).toBe('finished');
-      void team;
     }
   });
 
@@ -448,12 +487,12 @@ describe('host controls', () => {
     const { room, ctx } = started();
     everyoneWrites(room, 1, ctx);
     const presenter = room.turn.playerId;
-    const host = 'p0';
-    const target = presenter === host ? 'p2' : presenter;
-    if (presenter === host) return; // host cannot kick self; covered below
-    E.kick(room, host, target, 5, ctx);
+    const host = presenter === 'p0' ? 'p1' : 'p0'; // the host can't kick themselves, so make someone else the host
+    room.hostId = host;
+    E.kick(room, host, presenter, 5, ctx);
     expect(room.turnIndex).toBe(1);
-    expect(room.players.find((p) => p.id === target)).toBeUndefined();
+    expect(room.players.find((p) => p.id === presenter)).toBeUndefined();
+    expect(room.turn.playerId).not.toBe(presenter);
   });
 
   it('cannot kick yourself or strangers; only host kicks', () => {
@@ -461,5 +500,141 @@ describe('host controls', () => {
     expect(() => E.kick(room, 'p0', 'p0', 1, ctx)).toThrow();
     expect(() => E.kick(room, 'p0', 'nope', 1, ctx)).toThrow();
     expect(() => E.kick(room, 'p1', 'p2', 1, ctx)).toThrow(/host/);
+  });
+});
+
+// ---- review follow-ups -------------------------------------------------------
+function toTiebreak(room, ctx) {
+  let guard = 0;
+  while (!room.tiebreak && guard++ < 60) {
+    if (room.phase === 'decide') {
+      const t = room.turn;
+      for (const g of room.players.filter((p) => p.team === E.other(t.team))) {
+        if (room.phase !== 'decide') break; // the vote may already have resolved (absent teammates)
+        E.vote(room, g.id, t.truth ? 'lie' : 'truth', 1, ctx);
+      }
+    } else E.tick(room, room.deadline, ctx);
+  }
+  return room;
+}
+
+describe('host skip is phase-aware', () => {
+  it('ignores a skip aimed at a phase that has already moved on (no double skip)', () => {
+    const { room, ctx } = started();
+    everyoneWrites(room, 1, ctx);
+    expect(room.phase).toBe('explain');
+    E.tick(room, room.deadline, ctx); // the timer wins the race: explain -> question
+    E.hostSkip(room, 'p0', 5, ctx, 'explain'); // the host's tap was meant for explain
+    expect(room.phase).toBe('question');
+    E.hostSkip(room, 'p0', 6, ctx, 'question');
+    expect(room.phase).toBe('decide');
+    E.hostSkip(room, 'p0', 7, ctx, 'question'); // double tap
+    expect(room.phase).toBe('decide');
+  });
+});
+
+describe('removing players mid-turn', () => {
+  it('kicking the last voter we were waiting on resolves the vote at once', () => {
+    const { room, ctx } = started({ names: ['a', 'b', 'c', 'd', 'e', 'f'], teams: ['red', 'red', 'red', 'blue', 'blue', 'blue'] });
+    everyoneWrites(room, 1, ctx);
+    runToDecide(room, ctx);
+    const t = room.turn;
+    const [g1, g2, g3] = room.players.filter((p) => p.team === E.other(t.team));
+    const right = t.truth ? 'truth' : 'lie';
+    E.vote(room, g1.id, right, 2, ctx);
+    E.vote(room, g2.id, right, 2, ctx);
+    expect(room.phase).toBe('decide'); // g3 has not voted yet
+    const host = room.players.find((p) => p.id !== t.playerId && p.id !== g3.id).id;
+    room.hostId = host;
+    E.kick(room, host, g3.id, 3, ctx);
+    expect(room.phase).toBe('reveal');
+    expect(room.turn.result.correct).toBe(true);
+    expect(room.turn.result.truthVotes + room.turn.result.lieVotes).toBe(2);
+  });
+
+  it('a kicked voter\'s earlier vote is removed from the tally and the reveal', () => {
+    const { room, ctx } = started({ names: ['a', 'b', 'c', 'd', 'e', 'f'], teams: ['red', 'red', 'red', 'blue', 'blue', 'blue'] });
+    everyoneWrites(room, 1, ctx);
+    runToDecide(room, ctx);
+    const t = room.turn;
+    const guessers = room.players.filter((p) => p.team === E.other(t.team));
+    const host = room.players.find((p) => p.id !== t.playerId && p.team === t.team).id;
+    room.hostId = host;
+    E.vote(room, guessers[0].id, 'truth', 2, ctx);
+    E.kick(room, host, guessers[0].id, 3, ctx);
+    expect(room.turn.votes[guessers[0].id]).toBeUndefined();
+  });
+
+  it('kicking the tie-break presenter picks a replacement when another writer exists', () => {
+    const { room, ctx } = started({ names: ['a', 'b', 'c', 'd'], teams: ['red', 'red', 'blue', 'blue'], ctx: { rng: seeded(5) } });
+    everyoneWrites(room, 1, ctx);
+    toTiebreak(room, ctx);
+    const presenter = room.turn.playerId;
+    room.hostId = room.players.find((p) => p.id !== presenter).id;
+    E.kick(room, room.hostId, presenter, 9, ctx);
+    expect(room.tiebreak).toBe(true);
+    expect(room.turn.tiebreak).toBe(true);
+    expect(room.turn.playerId).not.toBe(presenter);
+    expect(room.phase).toBe('explain');
+  });
+
+  it('kicking the only possible tie-break presenters finishes cleanly with tiebreak=false', () => {
+    const { room, ctx } = started({ names: ['a', 'b'], teams: ['red', 'blue'], ctx: { rng: seeded(2) } });
+    room.players.push({ id: 'spec', tokenHash: 'z', name: 'Spec', team: 'red', avatarV: 0, statements: null }); // can vote, can't present
+    for (const id of ['p0', 'p1']) E.submitStatements(room, id, items(id), 1, ctx);
+    E.tick(room, 90_000, ctx); // the spectator never writes
+    toTiebreak(room, ctx);
+    const presenter = room.turn.playerId;
+    room.hostId = 'spec';
+    E.kick(room, 'spec', presenter, 9, ctx);
+    const left = room.players.find((p) => p.statements);
+    if (left) E.kick(room, 'spec', left.id, 10, ctx);
+    expect(room.phase).toBe('finished');
+    expect(room.tiebreak).toBe(false);
+    expect(room.winner).toBeNull();
+  });
+});
+
+describe('tie-break team choice', () => {
+  it('prefers a team with a present writer over a team that is entirely away', () => {
+    for (let s = 1; s <= 30; s++) {
+      const { room } = started({ names: ['a', 'b', 'c', 'd'], teams: ['red', 'red', 'blue', 'blue'] });
+      const away = { p0: true, p1: true }; // all of red is away at tie-break time
+      const ctx = { rng: seeded(s), isPresent: (p) => !away[p.id] };
+      for (const p of room.players) E.submitStatements(room, p.id, items(p.id), 1, { rng: seeded(s) });
+      toTiebreak(room, ctx);
+      expect(room.turn.team).toBe('blue');
+    }
+  });
+});
+
+describe('claiming the host role', () => {
+  it('lets anyone take over only when the host has gone', () => {
+    const { room } = lobby(['a', 'b', 'c']);
+    expect(() => E.claimHost(room, 'p1', { isPresent: () => true })).toThrow(/still around/);
+    E.claimHost(room, 'p1', { isPresent: (p) => p.id !== 'p0' });
+    expect(room.hostId).toBe('p1');
+    // the new host can now act, the old one cannot
+    expect(() => E.updateSettings(room, 'p0', { writeSecs: 20 })).toThrow(/host/);
+    E.updateSettings(room, 'p1', { writeSecs: 20 });
+    expect(room.settings.writeSecs).toBe(20);
+  });
+  it('rejects strangers', () => {
+    const { room } = lobby(['a', 'b']);
+    expect(() => E.claimHost(room, 'nobody', { isPresent: () => false })).toThrow();
+  });
+});
+
+describe('late joiners can vote', () => {
+  it('a player added during decide (allowLate) may vote if on the guessing team', () => {
+    const { room, ctx } = started();
+    room.settings.allowLate = true;
+    everyoneWrites(room, 1, ctx);
+    runToDecide(room, ctx);
+    const gt = E.other(room.turn.team);
+    const late = E.addPlayer(room, { id: 'late', tokenHash: 'x', name: 'Late' }, ctx);
+    late.team = gt;
+    E.vote(room, 'late', 'truth', 5, ctx);
+    expect(room.turn.votes.late).toBe('truth');
   });
 });

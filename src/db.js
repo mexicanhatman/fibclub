@@ -54,13 +54,20 @@ export function openDb(file = ':memory:') {
     timedRooms() {
       return q.active.all().map((r) => JSON.parse(r.data)).filter((r) => r.deadline != null);
     },
-    purgeOlderThan(cutoff) {
-      const codes = q.old.all(cutoff).map((r) => r.code);
-      for (const c of codes) {
-        q.delAvatars.run(c);
-        q.delRoom.run(c);
+    expiredCodes(cutoff) {
+      return q.old.all(cutoff).map((r) => r.code);
+    },
+    /** Remove a room and all its photos atomically. */
+    deleteRoom(code) {
+      db.exec('BEGIN');
+      try {
+        q.delAvatars.run(code);
+        q.delRoom.run(code);
+        db.exec('COMMIT');
+      } catch (e) {
+        db.exec('ROLLBACK');
+        throw e;
       }
-      return codes;
     },
     saveAvatar(code, playerId, buf) {
       q.putAv.run(code, playerId, buf);

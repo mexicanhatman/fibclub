@@ -43,7 +43,16 @@ iOS Safari does not support vibration, so iPhones get sound and the flash only.
 - `roomTtlDays`: rooms untouched for this long are deleted, along with their photos.
 - `maxAvatars`: total stored photos. When full, people still join, just without a picture.
 
-Environment: `PORT`, `DB_PATH`, `CONFIG_PATH`, `COOKIE_SECURE=1` (behind HTTPS), `LOG_LEVEL`.
+Environment: `PORT`, `DB_PATH`, `CONFIG_PATH`, `COOKIE_SECURE=1` (behind HTTPS), `LOG_LEVEL`, and
+`TRUST_PROXY` (comma-separated address or range of your reverse proxy, e.g. `loopback,uniquelocal`; unset by
+default so `X-Forwarded-For` is ignored and clients cannot spoof their IP past the rate limits).
+
+Notes for deploying:
+- A **bind mount** for `/data` must be writable by the container's `node` user (uid 1000): `chown 1000:1000 ./data`.
+  The default named volume needs nothing.
+- SQLite runs in WAL mode, so keep `/data` on a local disk with a single container (not NFS/SMB).
+- Behind a proxy, publish the port to localhost only (`127.0.0.1:3000:3000`) so nobody can bypass it.
+- Pin the base image (`node:24-slim`) to a digest if you want reproducible builds.
 
 ## Tech
 

@@ -137,8 +137,10 @@ test('a whole game: lobby, teams, photos, writing, rounds, alarms, rejoin, winne
   expect(await ps[2].page.getByTestId('winner').textContent()).toMatch(/team wins!/);
 
   // alarms: the full-screen flash was shown at least once, and the phone was told to vibrate
-  const vib = await ps[1].page.evaluate(() => window.__vib.length);
-  expect(vib + (sawAlarm ? 1 : 0)).toBeGreaterThan(0);
+  // alarm() vibrates with a PATTERN (array); the reveal chime vibrates with a bare number, so count patterns only
+  const alarmBuzzes = await ps[1].page.evaluate(() => window.__vib.filter((p) => Array.isArray(p)).length);
+  expect(alarmBuzzes).toBeGreaterThanOrEqual(2); // explain->question and question->decide, at least once each
+  expect(sawAlarm || alarmBuzzes > 0).toBe(true);
 
   // scores shown on finish are consistent for everyone
   const sr = await h.getByTestId('score-red').textContent();
@@ -149,6 +151,15 @@ test('a whole game: lobby, teams, photos, writing, rounds, alarms, rejoin, winne
   // play again returns everyone to the lobby
   await h.getByTestId('again').click();
   for (const p of ps) await expect(p.page.getByTestId('room-code')).toBeVisible();
+
+  // a second game starts with empty forms: last game's drafts must not leak back in
+  await h.getByTestId('start').click();
+  for (const p of ps) await expect(p.page.getByTestId('slot-0')).toBeVisible();
+  for (const p of ps) for (let i = 0; i < 4; i++) await expect(p.page.getByTestId(`slot-${i}`)).toHaveValue('');
+  await h.getByTestId('skip').click(); // host skips writing: nobody wrote, so the game ends
+  await expect(h.getByTestId('winner')).toBeVisible();
+  await h.getByTestId('again').click();
+  await expect(h.getByTestId('room-code')).toBeVisible();
 
   // coming back to "/" with no hash drops you into your room (cookie-based)
   await ps[1].page.goto('/');

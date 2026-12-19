@@ -4,10 +4,12 @@ services:
     image: fib-club:latest
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "3000:3000"   # behind a proxy use "127.0.0.1:3000:3000" so it can't be bypassed
     environment:
       # Set to 1 when serving over HTTPS (cookies get the Secure flag).
       COOKIE_SECURE: "0"
+      # Behind a reverse proxy, name it so client IPs (and rate limits) are right, e.g. "loopback,uniquelocal".
+      # TRUST_PROXY: "uniquelocal"
     volumes:
       # SQLite database, photos and (optional) config.json live here.
       - fib-data:/data

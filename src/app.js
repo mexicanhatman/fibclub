@@ -17,7 +17,7 @@ function limiter(max, windowMs, now) {
   return (key) => {
     const t = now();
     const h = hits.get(key);
-    if (!h || t - h.start > windowMs) {
+    if (!h || t < h.start || t - h.start > windowMs) { // t < start: the clock stepped backwards
       hits.set(key, { start: t, n: 1 });
       return true;
     }
@@ -27,18 +27,29 @@ function limiter(max, windowMs, now) {
   };
 }
 
-export function buildApp({ service, logger = false, secureCookies = false, rateLimit = true } = {}) {
-  const app = Fastify({ logger, bodyLimit: 200 * 1024, trustProxy: true });
+/**
+ * `trustProxy`: false (default) means req.ip is the socket address, so X-Forwarded-For is ignored. Behind a
+ * reverse proxy pass its address(es), e.g. 'loopback' or ['loopback', 'uniquelocal'] (TRUST_PROXY env var).
+ * Never `true`: that lets any client spoof its IP and dodge the rate limits.
+ */
+export function buildApp({ service, logger = false, secureCookies = false, rateLimit = true, trustProxy = false } = {}) {
+  const app = Fastify({ logger, bodyLimit: 200 * 1024, trustProxy });
   app.register(cookie);
+  app.addHook('onSend', async (req, reply) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+  });
 
-  const allow = rateLimit ? limiter(40, 60_000, service.now) : () => true;
+  const mkLimit = (max) => (rateLimit ? limiter(max, 60_000, service.now) : () => true);
+  const allowCreate = mkLimit(10); // rooms are scarce: 10 a minute per IP
+  const allowJoin = mkLimit(40);
+  const allowMiss = mkLimit(60); // wrong-room / not-a-member lookups, so codes can't be scanned
   const cookieName = (code) => `fc_${code}`;
   const cookieOpts = { path: '/', httpOnly: true, sameSite: 'lax', secure: secureCookies, maxAge: COOKIE_MAX_AGE };
 
   const setSession = (reply, code, token) => {
     reply.setCookie(cookieName(code), token, cookieOpts);
-    // Non-secret hint so the home page can offer "back to your room".
-    reply.setCookie('fc_last', code, { ...cookieOpts, httpOnly: false });
+    // Hint so the home page can offer "back to your room" (read server-side via /api/me).
+    reply.setCookie('fc_last', code, cookieOpts);
   };
 
   app.setErrorHandler((err, req, reply) => {
@@ -52,30 +63,30 @@ export function buildApp({ service, logger = false, secureCookies = false, rateL
 
   const requireAuth = (req, reply) => {
     const code = String(req.params.code || '').toUpperCase();
-    if (!service.getRoom(code)) {
-      reply.code(404).send({ error: 'no_room', message: 'No room with that code.' });
+    const miss = (status, error, message) => {
+      if (!allowMiss(`m:${req.ip}`)) reply.code(429).send({ error: 'slow_down', message: 'Slow down a little.' });
+      else reply.code(status).send({ error, message });
       return null;
-    }
+    };
+    if (!service.getRoom(code)) return miss(404, 'no_room', 'No room with that code.');
     const a = service.auth(code, req.cookies[cookieName(code)]);
-    if (!a) {
-      reply.code(401).send({ error: 'not_joined', message: 'You are not in this room.' });
-      return null;
-    }
+    if (!a) return miss(401, 'not_joined', 'You are not in this room.');
     return a;
   };
 
-  const withAvatar = (code, pid, avatar) => {
-    if (avatar === undefined) return;
-    if (avatar === null) return service.setAvatar(code, pid, null);
+  /** Validate an avatar payload BEFORE anything is created. undefined = untouched, null = remove. */
+  const parseAvatar = (avatar) => {
+    if (avatar === undefined || avatar === null) return avatar;
     const buf = decodeAvatar(avatar);
     if (!buf) throw new E.EngineError('bad_avatar', 'That picture did not work. Try another.');
-    service.setAvatar(code, pid, buf);
+    return buf;
   };
 
   // On create/join a full photo store must not block playing: report it and carry on.
-  const softAvatar = (code, pid, avatar) => {
+  const softAvatar = (code, pid, buf) => {
+    if (buf === undefined) return false;
     try {
-      withAvatar(code, pid, avatar);
+      service.setAvatar(code, pid, buf);
       return false;
     } catch (e) {
       if (e.code === 'photos_full') return true;
@@ -95,24 +106,26 @@ export function buildApp({ service, logger = false, secureCookies = false, rateL
 
   // ---- create / join --------------------------------------------------------
   app.post('/api/rooms', async (req, reply) => {
-    if (!allow(`c:${req.ip}`)) return reply.code(429).send({ error: 'slow_down', message: 'Slow down a little.' });
+    if (!allowCreate(`c:${req.ip}`)) return reply.code(429).send({ error: 'slow_down', message: 'Slow down a little.' });
     const { name, avatar } = req.body || {};
     E.cleanName(name);
+    const avatarBuf = parseAvatar(avatar); // a bad picture must not leave an orphan room behind
     const { room, playerId, token } = service.createRoom({ name });
-    const photoSkipped = softAvatar(room.code, playerId, avatar);
+    const photoSkipped = softAvatar(room.code, playerId, avatarBuf);
     setSession(reply, room.code, token);
     return { code: room.code, playerId, photoSkipped };
   });
 
   app.post('/api/rooms/:code/join', async (req, reply) => {
-    if (!allow(`j:${req.ip}`)) return reply.code(429).send({ error: 'slow_down', message: 'Slow down a little.' });
+    if (!allowJoin(`j:${req.ip}`)) return reply.code(429).send({ error: 'slow_down', message: 'Slow down a little.' });
     const code = String(req.params.code || '').toUpperCase();
     const { name, avatar } = req.body || {};
     const existingToken = req.cookies[cookieName(code)];
     const known = service.getRoom(code) && service.authPlayer(service.getRoom(code), existingToken);
     if (!known) E.cleanName(name); // brand-new players need a name; returning ones may omit it
+    const avatarBuf = parseAvatar(avatar); // validate before a ghost player is added
     const { room, playerId, token, rejoined } = service.join({ code, token: existingToken, name });
-    const photoSkipped = softAvatar(room.code, playerId, avatar);
+    const photoSkipped = softAvatar(room.code, playerId, avatarBuf);
     setSession(reply, room.code, token);
     return { code: room.code, playerId, rejoined, photoSkipped };
   });
@@ -134,19 +147,40 @@ export function buildApp({ service, logger = false, secureCookies = false, rateL
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
+      'X-Content-Type-Options': 'nosniff',
     });
-    res.write('retry: 1500\n\n');
-    const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    const pid = a.player.id;
-    const unsub = service.subscribe(a.room.code, pid, send, () => res.end());
-    const hb = setInterval(() => {
-      service.touch(pid);
-      res.write(': hb\n\n');
-    }, 15_000);
-    req.raw.on('close', () => {
+    // A write to an ended or broken socket throws / emits 'error', which would take the whole
+    // process down. Everything goes through `write`, and every exit path goes through `cleanup`.
+    let closed = false;
+    let unsub = () => {};
+    let hb = null;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
       clearInterval(hb);
       unsub();
-    });
+      if (!res.writableEnded && !res.destroyed) res.end();
+    };
+    const write = (chunk) => {
+      if (closed || res.writableEnded || res.destroyed) return;
+      try {
+        res.write(chunk);
+      } catch {
+        cleanup();
+      }
+    };
+    res.on('error', cleanup);
+    res.on('close', cleanup);
+    req.raw.on('close', cleanup);
+
+    write('retry: 1500\n\n');
+    const pid = a.player.id;
+    unsub = service.subscribe(a.room.code, pid, (event, data) => write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`), cleanup);
+    hb = setInterval(() => {
+      service.touch(pid);
+      write(': hb\n\n');
+    }, 15_000);
+    hb.unref?.();
   });
 
   // ---- lobby ------------------------------------------------------------------
@@ -161,8 +195,15 @@ export function buildApp({ service, logger = false, secureCookies = false, rateL
     const a = requireAuth(req, reply);
     if (!a) return;
     const { name, avatar } = req.body || {};
+    const avatarBuf = parseAvatar(avatar);
     if (name !== undefined) service.mutate(a.room.code, (r) => E.setProfile(r, a.player.id, { name }));
-    withAvatar(a.room.code, a.player.id, avatar);
+    if (avatarBuf !== undefined) service.setAvatar(a.room.code, a.player.id, avatarBuf);
+    return { ok: true };
+  });
+
+  // Forget "my last room" so Leave sticks (the per-room player cookie stays, so you can still rejoin by code).
+  app.post('/api/leave', async (req, reply) => {
+    reply.clearCookie('fc_last', { path: '/' });
     return { ok: true };
   });
 
@@ -173,7 +214,8 @@ export function buildApp({ service, logger = false, secureCookies = false, rateL
     E.kick(room, pid, body.playerId, now, ctx);
     service.db.deleteAvatar(room.code, body.playerId);
   }));
-  app.post('/api/rooms/:code/skip', act(({ room, pid, now, ctx }) => E.hostSkip(room, pid, now, ctx)));
+  app.post('/api/rooms/:code/skip', act(({ room, pid, now, ctx, body }) => E.hostSkip(room, pid, now, ctx, body.phase)));
+  app.post('/api/rooms/:code/claim-host', act(({ room, pid, ctx }) => E.claimHost(room, pid, ctx)));
   app.post('/api/rooms/:code/again', act(({ room, pid }) => E.playAgain(room, pid)));
 
   // ---- gameplay -----------------------------------------------------------------
@@ -186,13 +228,17 @@ export function buildApp({ service, logger = false, secureCookies = false, rateL
     return { items: service.suggestions(a.room, 3) };
   });
 
-  // Avatars are not secret (everyone in the room sees them) but ids are unguessable.
+  // Photos are only for people in the room (the cookie rides along on same-origin <img> requests).
+  // The bytes are user-supplied, so they are served inert: fixed type, nosniff, sandboxed CSP.
   app.get('/avatar/:code/:pid', async (req, reply) => {
-    const buf = service.db.getAvatar(String(req.params.code).toUpperCase(), req.params.pid);
+    const a = requireAuth(req, reply);
+    if (!a) return;
+    const buf = service.db.getAvatar(a.room.code, req.params.pid);
     if (!buf) return reply.code(404).send();
     return reply
       .header('Content-Type', 'image/jpeg')
-      .header('Cache-Control', 'public, max-age=31536000, immutable')
+      .header('Content-Security-Policy', "default-src 'none'; sandbox")
+      .header('Cache-Control', 'private, max-age=31536000, immutable')
       .send(buf);
   });
 

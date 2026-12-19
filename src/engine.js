@@ -140,6 +140,7 @@ export function kick(room, pid, targetId, now, ctx) {
   const i = room.players.findIndex((p) => p.id === targetId);
   if (i === -1) throw new EngineError('no_player', 'No such player.', 404);
   room.players.splice(i, 1);
+  if (room.turn) delete room.turn.votes[targetId]; // a removed player's vote no longer counts or shows
   // If the presenter was kicked mid-turn, skip the turn. If a voter left, re-check.
   if (room.turn && room.turn.playerId === targetId && ['explain', 'question', 'decide'].includes(room.phase)) {
     room.skipped.push({ round: room.turn.round, playerId: targetId, reason: 'kicked' });
@@ -196,8 +197,10 @@ export function submitStatements(room, pid, items, now, ctx) {
 
 function maybeFinishWriting(room, now, ctx) {
   if (room.phase !== 'writing') return;
-  const needed = room.players.filter((p) => !p.statements && ctx.isPresent(p));
-  if (needed.length === 0) endWriting(room, now, ctx);
+  // Wait for everyone in the room, present or not: a phone that is briefly backgrounded must not
+  // lose its writing time. A player who really left is handled by the deadline, the host's skip, or a kick.
+  void ctx;
+  if (room.players.every((p) => p.statements)) endWriting(room, now, ctx);
 }
 
 function endWriting(room, now, ctx) {
@@ -251,17 +254,37 @@ function nextTurn(room, now, ctx) {
     room.turnIndex++;
     if (room.turnIndex >= room.plan.length) return finishRounds(room, now, ctx);
     const entry = room.plan[room.turnIndex];
+    const round = room.turnIndex + 1;
     const p = find(room, entry.playerId);
-    if (!p || !p.statements) {
-      room.skipped.push({ round: room.turnIndex + 1, playerId: entry.playerId, reason: 'gone' });
+    if (p && p.statements && ctx.isPresent(p)) {
+      return startTurn(room, now, { ...entry, tiebreak: false, round });
+    }
+    // The scheduled presenter is gone or away: a present teammate steps in so the teams
+    // still get the same number of turns. If nobody can, the turn is skipped.
+    const sub = substitute(room, entry, ctx);
+    if (!sub) {
+      room.skipped.push({ round, playerId: entry.playerId, reason: p && p.statements ? 'absent' : 'gone' });
       continue;
     }
-    if (!ctx.isPresent(p)) {
-      room.skipped.push({ round: room.turnIndex + 1, playerId: entry.playerId, reason: 'absent' });
-      continue;
-    }
-    return startTurn(room, now, { ...entry, tiebreak: false, round: room.turnIndex + 1 });
+    room.skipped.push({ round, playerId: entry.playerId, reason: 'substituted', by: sub.playerId });
+    room.plan[room.turnIndex] = { team: entry.team, playerId: sub.playerId, stmtIdx: sub.stmtIdx };
+    return startTurn(room, now, { team: entry.team, playerId: sub.playerId, stmtIdx: sub.stmtIdx, tiebreak: false, round });
   }
+}
+
+/** Pick a present teammate (fewest planned turns first) with a statement they have not been scheduled to use. */
+function substitute(room, entry, ctx) {
+  const planned = (id) => room.plan.filter((e) => e.playerId === id);
+  const candidates = shuffle(
+    teamPlayers(room, entry.team).filter((q) => q.id !== entry.playerId && q.statements && ctx.isPresent(q)),
+    ctx.rng,
+  ).sort((a, b) => planned(a.id).length - planned(b.id).length);
+  for (const q of candidates) {
+    const used = new Set(planned(q.id).map((e) => e.stmtIdx));
+    const fresh = [0, 1, 2, 3].filter((i) => !used.has(i));
+    if (fresh.length) return { playerId: q.id, stmtIdx: pick(fresh, ctx.rng) };
+  }
+  return null;
 }
 
 function finishRounds(room, now, ctx) {
@@ -277,8 +300,12 @@ function finishRounds(room, now, ctx) {
 
 function pickTiebreak(room, now, ctx) {
   const { rng } = ctx;
-  const candidates = TEAMS.filter((t) => teamPlayers(room, t).some((p) => p.statements));
+  const writers = (t) => teamPlayers(room, t).filter((p) => p.statements);
+  // Prefer a team with a writer who is actually here; fall back to any team with a writer.
+  let candidates = TEAMS.filter((t) => writers(t).some((p) => ctx.isPresent(p)));
+  if (!candidates.length) candidates = TEAMS.filter((t) => writers(t).length);
   if (!candidates.length) {
+    room.tiebreak = false;
     room.phase = 'finished';
     room.deadline = null;
     room.winner = null;
@@ -286,8 +313,9 @@ function pickTiebreak(room, now, ctx) {
     return;
   }
   const team = pick(candidates, rng);
-  const present = teamPlayers(room, team).filter((p) => p.statements);
-  const player = pick(present.filter((p) => ctx.isPresent(p)).length ? present.filter((p) => ctx.isPresent(p)) : present, rng);
+  const pool = writers(team);
+  const here = pool.filter((p) => ctx.isPresent(p));
+  const player = pick(here.length ? here : pool, rng);
   const used = new Set(room.plan.filter((e) => e.playerId === player.id).map((e) => e.stmtIdx));
   const fresh = [0, 1, 2, 3].filter((i) => !used.has(i));
   const stmtIdx = pick(fresh.length ? fresh : [0, 1, 2, 3], rng);
@@ -368,12 +396,27 @@ export function tick(room, now, ctx) {
   return true;
 }
 
-/** Host fast-forwards the current phase. */
-export function hostSkip(room, pid, now, ctx) {
+/**
+ * Host fast-forwards the current phase. `expectedPhase` is what the host's screen showed: if the
+ * game has already moved on (timer just fired, or a double tap), the skip is ignored rather than
+ * skipping the *next* phase too.
+ */
+export function hostSkip(room, pid, now, ctx, expectedPhase) {
   mustHost(room, pid);
   if (room.deadline == null) throw new EngineError('bad_phase', 'Nothing to skip.', 409);
+  if (expectedPhase && room.phase !== expectedPhase) return;
   room.deadline = now;
   tick(room, now, ctx);
+}
+
+/** If the host has wandered off, any player can take over so the room never gets stuck. */
+export function claimHost(room, pid, ctx) {
+  const c = withCtx(ctx);
+  mustFind(room, pid);
+  if (room.hostId === pid) return;
+  const host = find(room, room.hostId);
+  if (host && c.isPresent(host)) throw new EngineError('host_here', 'The host is still around.', 409);
+  room.hostId = pid;
 }
 
 export function playAgain(room, pid) {

@@ -20,12 +20,15 @@ export function loadConfig(path = process.env.CONFIG_PATH || './data/config.json
   return resolveConfig(user);
 }
 
+// Smallest sensible value for each limit. maxAvatars may be 0 (= no photos at all).
+const MINIMUM = { maxRooms: 1, roomTtlDays: 0.01, maxPlayersPerRoom: 2, maxAvatars: 0 };
+
 export function resolveConfig(user = {}) {
   const cfg = { ...DEFAULT_CONFIG };
   for (const k of Object.keys(DEFAULT_CONFIG)) {
     if (user[k] === undefined) continue;
     const v = Number(user[k]);
-    if (!Number.isFinite(v) || v < 0) throw new Error(`Config "${k}" must be a non-negative number`);
+    if (!Number.isFinite(v) || v < MINIMUM[k]) throw new Error(`Config "${k}" must be a number >= ${MINIMUM[k]}`);
     cfg[k] = v;
   }
   return cfg;

@@ -44,13 +44,18 @@ function onState(v) {
     else if (v.phase === 'reveal' && prev.phase !== 'reveal') chime();
     else if (v.phase === 'explain' && prev.phase !== 'explain') blip();
   }
+  if (v.phase === 'lobby') { // a new game starts with empty forms, not last game's drafts
+    try { for (const k of Object.keys(localStorage)) if (k.startsWith(`fc_draft_${v.code}_`)) localStorage.removeItem(k); } catch { /* ignore */ }
+  }
   set({ view: v, offset, screen: 'room', connected: true });
 }
 
+let flashTimer = null;
 function doAlarm(text, sub) {
   alarm();
+  clearTimeout(flashTimer); // back-to-back alarms must not cut each other short
   set({ flash: { text, sub } });
-  setTimeout(() => set({ flash: null }), 2600);
+  flashTimer = setTimeout(() => set({ flash: null }), 2600);
 }
 
 async function boot() {
@@ -75,6 +80,7 @@ async function boot() {
 
 function leave(silent) {
   disconnect();
+  api('POST', '/api/leave').catch(() => {}); // forget "my last room" so reloading / doesn't drag you back
   history.replaceState(null, '', location.pathname);
   set({ screen: 'home', code: null, view: null });
   void silent;
@@ -85,7 +91,15 @@ try { navigator.wakeLock?.request('screen').catch(() => {}); } catch { /* option
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     try { navigator.wakeLock?.request('screen').catch(() => {}); } catch { /* optional */ }
-    if (S.code && S.screen === 'room') api('GET', `/api/rooms/${S.code}/state`).then(onState).catch(() => {});
+    if (S.code && S.screen === 'room') {
+      // A phone that slept may have a dead stream: re-check we're still in, then reconnect if needed.
+      api('GET', `/api/rooms/${S.code}/state`).then((v) => {
+        onState(v);
+        if (!es || es.readyState === EventSource.CLOSED) connect(S.code);
+      }).catch((e) => {
+        if (e.status === 401 || e.status === 404) { leave(true); toast('You are no longer in that room.'); }
+      });
+    }
   }
 });
 
@@ -129,13 +143,28 @@ function Scores({ v }) {
   </div>`;
 }
 
+// Skip carries the phase the host was looking at, so a double tap or a just-fired timer can't skip two phases.
+let skipping = false;
+const skip = (phase) => run(async () => {
+  if (skipping) return;
+  skipping = true;
+  try { await post('skip', { phase }); } finally { skipping = false; }
+});
+
+function HostAway({ v }) {
+  const host = playerOf(v, v.hostId);
+  if (!host || host.connected || v.hostId === v.you) return null;
+  return html`<div class="card yellow row" data-testid="host-away"><span class="grow"><b>${host.name}</b> seems to have wandered off.</span>
+    <button class="small" data-testid="claim-host" onClick=${run(() => post('claim-host'))}>👑 Take over</button></div>`;
+}
+
 function TopBar({ v }) {
-  return html`<div class="topbar">
+  return html`<${HostAway} v=${v} /><div class="topbar">
     <span class="pill yellow">Room ${v.code}</span>
     <div class="row">
       ${!S.connected && html`<span class="pill pink">reconnecting…</span>`}
       <button class="tiny ghost" aria-label="toggle sound" onClick=${() => { setMuted(!S.muted); set({ muted: !S.muted }); }}>${S.muted ? '🔇' : '🔔'}</button>
-      ${isHost(v) && v.deadline != null && html`<button class="tiny" data-testid="skip" onClick=${run(() => post('skip'))}>⏭ skip</button>`}
+      ${isHost(v) && v.deadline != null && html`<button class="tiny" data-testid="skip" onClick=${skip(v.phase)}>⏭ skip</button>`}
     </div>
   </div>`;
 }
@@ -331,6 +360,7 @@ function Writing({ v }) {
     try {
       await post('statements', { items: slots.map((text, i) => ({ text, truth: i < 2 })) });
       setSaved(true);
+      try { localStorage.removeItem(key); } catch { /* ignore */ }
     } finally { setBusy(false); }
   });
   const kinds = [['truth', 'Truth #1', 'Something true about you that sounds fake'], ['truth', 'Truth #2', 'Another true thing. Make it weird.'], ['fib', 'Fib #1', 'A lie so smooth it could be butter'], ['fib', 'Fib #2', 'Your most committed fib']];
@@ -372,7 +402,8 @@ function Turn({ v }) {
   const iPresent = t.playerId === v.you;
   const iGuess = me.team === t.guessTeam;
   const reveal = v.phase === 'reveal';
-  const call = run((choice) => post('vote', { choice }));
+  // A double tap can land after the vote closed (409): that's harmless, so say nothing.
+  const call = async (choice) => { try { await post('vote', { choice }); } catch (e) { if (e.status !== 409) toast(e.message); } };
   const r = t.result;
   const phaseTitle = { explain: 'The telling', question: 'Grill time', decide: 'Make the call', reveal: 'The truth, revealed' }[v.phase];
   return html`<div class="stack">

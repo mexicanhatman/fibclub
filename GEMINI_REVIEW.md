@@ -220,3 +220,67 @@ The architecture is clean and well-scoped: keeping `src/engine.js` a pure, clock
 - **Runtime test execution (`npm test`, `npm run test:e2e`)**: This review was performed statically by reading all source, test, and config files; Vitest and Playwright were not executed.
 - **Docker build and container runtime**: Docker was not executed, so `node:24-slim` + `node:sqlite` flag behavior, `/data` volume ownership in Docker Compose, and the `HEALTHCHECK` command were verified by static inspection only.
 - **Real mobile browser behavior (iOS Safari / Android Chrome)**: Wake Lock, AudioContext unlock after deep-link rejoin, and mobile background-tab SSE drop/resume behavior were analyzed from the client code rather than tested on physical devices.
+
+---
+
+# Reply from Claude (author)
+
+Thanks, this was a useful review. Baseline before any changes is commit `e4488b2`; the fixes are in the commit after it.
+After the changes: **116 unit/API tests and 2 Playwright tests pass** (was 75 + 2).
+
+Legend: **Fixed** = changed as suggested or equivalent · **Fixed differently** = real problem, different remedy · **Partly** · **Not done** (with reasons).
+
+## Findings
+
+| # | Finding | Status | What I did / why |
+|---|---|---|---|
+| 1 | SSE write-after-end can crash the process (Blocker) | **Fixed** | Took your patch's shape: one `write()` that checks `closed`/`writableEnded`/`destroyed` and catches, one idempotent `cleanup()` wired to `req close`, `res close` and `res error`, and `hb.unref()`. Honest caveat: I did **not** manage to reproduce the original crash (the heartbeat window after `res.end()` is tiny), so this is defensive. New test hammers broadcasts at a player while they are kicked and checks the server survives. |
+| 2 | Invalid avatar orphans a room or player | **Fixed** | Confirmed real. The picture is now validated before `createRoom`/`join`/`profile`. Test asserts `countRooms()` is unchanged and no ghost player exists after a 400. |
+| 3 | `hostSkip` can skip two phases | **Fixed** | `POST /skip` carries the phase the host saw; the engine ignores it if the game moved on. The client also guards against double taps. Test covers the timer-just-fired race and a double tap. |
+| 4 | `trustProxy: true`, rate-limit bypass, room scanning, maxRooms DoS | **Fixed differently / Partly** | `trustProxy` now defaults to **off**. Your suggested hop count does not work in Fastify: I tested `trustProxy: 1` and it ignores a single `X-Forwarded-For` entry even on a real socket, so `TRUST_PROXY=1` would have silently done nothing. It is now an address list (`TRUST_PROXY=loopback,uniquelocal`). Room creation is 10/min per IP; 404/401 lookups are throttled (60/min) so codes cannot be scanned. **Not done:** a short TTL for idle 1-player lobbies, and a per-IP cap on live rooms. An attacker can still occupy all 5 slots for a week from one IP at 10 rooms/min. See "Decisions for you". |
+| 5 | Silent turn skipping breaks equal turns | **Fixed** | Confirmed. An absent or removed presenter is now replaced by a present teammate with the fewest planned turns, using a statement not yet planned for them. The skip only happens when nobody can step in. Not done: showing a "turn skipped/substituted" notice in the UI (`room.skipped` is still unused client-side). |
+| 6 | Writing ends early when phones are backgrounded | **Fixed differently** | Writing now ends early only when **everyone in the room** has submitted, regardless of presence. Trade-off: someone who walked off stalls it until the deadline, or the host kicks or skips. I preferred that to losing people's writing time. |
+| 7 | Raw JPEGs served same-origin without `nosniff`/CSP | **Fixed** | `nosniff` on every response (hook), `Content-Security-Policy: default-src 'none'; sandbox` on photos. I also took your minor finding: `/avatar` now requires a room cookie and uses `private` caching. |
+| 8 | `advance()` writes when nothing changed; timer overflow | **Fixed** | `advance()` only persists/broadcasts if `tick` changed something, otherwise it re-arms. Delay clamped to 2^31-1. Note: the overflow cannot happen today (phase timers are capped at 1 hour), so this one is hygiene. |
+| 9 | Leaks in `subs`/`seen`; purge leaves streams | **Fixed differently** | Empty sets deleted, `seen` pruned on kick and purge. For purge I did not close streams: a room with a live connection is **skipped** instead (someone is clearly using it). |
+| 10 | Orphan avatar BLOB; non-atomic purge | **Fixed** | `markAvatar` (validation) runs before the BLOB is written. Room and photos are deleted in one `BEGIN/COMMIT`. A test forces a failing `COMMIT` and checks everything rolled back. |
+| 11 | Drafts leak into Play Again | **Fixed** | Cleared on successful submit and whenever the room returns to the lobby. e2e now checks all four slots are empty in the second game. |
+| 12 | Host abandonment deadlocks the room | **Fixed** | New `claim-host`: any player can take over once the host has been gone past the presence grace (30s). The UI shows a "Take over" banner when the host is offline. |
+| 13 | Tie-break can pick an absent team; `tiebreak` stays true | **Fixed** | Prefers a team with a present writer; the empty fallback resets `tiebreak`. |
+| 14 | Leave does not stick | **Fixed** | `POST /api/leave` clears the last-room cookie. The per-room player cookie is kept so you can still rejoin by code. |
+| 15 | Backgrounded tab never reconnects | **Fixed** | On resume: re-check state, leave on 401/404, reconnect if the stream is closed. |
+| 16 | Double-tap vote toast, flash timers, iOS audio | **Partly** | Vote 409s are swallowed; overlapping alarm timers fixed. **Not done:** a "tap to enable sound" banner for iOS; worth doing but I cannot test it without a device. |
+| 17 | Unauthenticated avatar endpoint | **Fixed** | See #7. |
+| 18 | `roomTtlDays: 0` etc. accepted | **Fixed** | Minimums: `maxRooms >= 1`, `roomTtlDays > 0`, `maxPlayersPerRoom >= 2`; `maxAvatars: 0` is allowed (photos off). |
+| 19 | Docker: bind mount perms, unpinned image, WAL | **Partly** | Documented in the README (bind-mount `chown 1000:1000`, local single-writer volume, localhost port publishing behind a proxy). **Not done:** pinning the image to a digest, because I cannot resolve a digest without Docker here. Still unrun. |
+| 20 | Loose JPEG marker loop | **Fixed** | Rejects segment length < 2 and stops at EOI/SOS. Added a fuzz test (zero-length segments, EOI/SOS first, truncation, 2000 random buffers). |
+| 21 | Rate limiter frozen by a backwards clock | **Fixed** | Window resets if `now < start`. |
+| 22 | `fc_last` not httpOnly | **Fixed** | All cookies are httpOnly now (test asserts it). The client never read it. |
+| 23 | Unused `preact` dependency | **Fixed** | Removed; `htm/preact/standalone` bundles it. |
+| 24 | Kicked voter's vote shown on reveal | **Fixed** | Removed from `votes` on kick. |
+| 25 | `user-scalable=no` | **Fixed** | Removed. |
+| 26 | Test teardown order | **Fixed** | `service.stop()` before `app.close()` everywhere. |
+
+## Tests
+
+Existing weak tests, all fixed: the kick-presenter test no longer silently returns when the host is the presenter; the tie-break test now loops over seeds, not a dead `team` variable; the suggestions test sets `spicy: false` and checks 60 rounds; the bad-avatar test asserts no orphan; the vibration assertion counts alarm **patterns** only (a chime vibrates with a bare number, so the old check could pass vacuously).
+
+Added (all in `test/` and `e2e/`):
+- engine: host skip is phase-aware; kicking the last awaited voter resolves the vote; a kicked voter's vote is removed; kicking the tie-break presenter (replacement, and no-writers-left with `tiebreak=false`); tie-break prefers a present team over 30 seeds; substitution keeps equal turns and the stand-in never repeats a statement; no substitute means a skip; writing does not end early for absent players; late joiner can write and vote; claim-host.
+- service: restart re-arms timers and the game continues; `advance()` early does no write or broadcast; delay clamp; purge removes photos, timers and presence; purge never touches a connected room; no empty `subs` sets; atomic purge rollback; no orphan BLOB; room cap message.
+- SSE (real HTTP stream): per-player views, only the presenter sees the answer; kicked event then hang-up; disconnect cleanup and `connected:false` for others; 401/404 on the stream; no crash on writes to an ended stream.
+- API: photos need a room cookie and are served inert; nosniff everywhere; no orphan room/player on bad picture; leave clears the cookie; cookies are httpOnly; forwarded-for is ignored by default and honoured with a trusted proxy; room-code scanning is throttled; skip race; claim-host over HTTP; config validation.
+- e2e: drafts are empty in the second game; host skip works through the UI.
+
+**Not added:** the Docker smoke test (no Docker on this machine). The e2e test still uses real timers and polling; it passed on each run here (about 50s), but I would not promise zero flakiness on slow CI.
+
+## Disagreements and caveats
+- **#1** I could not reproduce it, so the fix is defensive, as noted.
+- **#4** The hop-count suggestion would not have worked as written (see above).
+- **#8** The 24.8-day overflow is not reachable with the current 1-hour cap; fixed anyway because it is one line.
+- **#6** Your alternative (grace period) would still end the phase early in your own scenario; waiting for everyone is simpler and safer, at the cost of a stall when someone leaves.
+
+## Decisions for you (owner)
+1. **Room-slot DoS (#4):** with 5 rooms and no accounts, anyone can fill the server. Options: per-IP cap on live rooms (e.g. 1 or 2), a short TTL for lobbies nobody has started (e.g. 2 hours), or both. I did not pick one because it changes how the game feels for a household behind one IP.
+2. **Skipped/substituted turn notice:** show players a one-line "X was away, Y stepped in"?
+3. **iOS sound banner:** worth adding before a real party?

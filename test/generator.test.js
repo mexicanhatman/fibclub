@@ -56,3 +56,25 @@ describe('avatar validation', () => {
     expect(decodeAvatar('<script>')).toBeNull();
   });
 });
+
+describe('parseJpegSize on hostile input', () => {
+  const sof = (w, h) => [0xff, 0xc0, 0x00, 0x11, 0x08, h >> 8, h & 255, w >> 8, w & 255, 0x03, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1];
+  const pad = Array(12).fill(0);
+  it('rejects a zero-length segment instead of looping or misreading', () => {
+    expect(parseJpegSize(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x00, ...pad, ...sof(8, 8)]))).toBeNull();
+  });
+  it('rejects EOI or SOS before any size header', () => {
+    expect(parseJpegSize(Buffer.from([0xff, 0xd8, 0xff, 0xd9, ...pad, ...sof(8, 8)]))).toBeNull();
+    expect(parseJpegSize(Buffer.from([0xff, 0xd8, 0xff, 0xda, ...pad, ...sof(8, 8)]))).toBeNull();
+  });
+  it('copes with truncated headers', () => {
+    expect(parseJpegSize(Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11]))).toBeNull();
+    expect(parseJpegSize(Buffer.from([0xff, 0xd8]))).toBeNull();
+  });
+  it('never throws on random bytes', () => {
+    for (let n = 0; n < 2000; n++) {
+      const b = Buffer.from([0xff, 0xd8, 0xff, ...Array.from({ length: 1 + (n % 60) }, () => Math.floor(Math.random() * 256))]);
+      expect(() => parseJpegSize(b)).not.toThrow();
+    }
+  });
+});

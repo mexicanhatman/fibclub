@@ -19,11 +19,14 @@ export function parseJpegSize(buf) {
     if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
       return { height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) };
     }
+    if (marker === 0xd9 || marker === 0xda) return null; // EOI / start of scan: no size header came first
     if (marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
       i += 2;
       continue;
     }
-    i += 2 + buf.readUInt16BE(i + 2);
+    const len = buf.readUInt16BE(i + 2);
+    if (len < 2) return null; // malformed segment length
+    i += 2 + len;
   }
   return null;
 }

@@ -48,12 +48,19 @@ export class GameService {
     this.subs.clear();
   }
 
+  /** Delete rooms (and their photos) untouched for the configured TTL. Rooms people are connected to are kept. */
   purge() {
-    const gone = this.db.purgeOlderThan(this.now() - this.roomTtlMs);
-    for (const c of gone) {
+    const gone = [];
+    for (const c of this.db.expiredCodes(this.now() - this.roomTtlMs)) {
+      if (this.subs.get(c)?.size) continue; // someone is still watching: not abandoned
+      const room = this.getRoom(c);
+      for (const p of room?.players || []) this.seen.delete(p.id);
+      this.db.deleteRoom(c); // rooms + avatars in one transaction
       this.rooms.delete(c);
+      this.subs.delete(c);
       clearTimeout(this.timers.get(c));
       this.timers.delete(c);
+      gone.push(c);
     }
     return gone;
   }
@@ -172,7 +179,12 @@ export class GameService {
   advance(code) {
     const room = this.getRoom(code);
     if (!room) return;
-    this.mutate(code, null);
+    if (E.tick(room, this.now(), this.ctx(room))) {
+      this.persist(room);
+      this.broadcast(room);
+    } else if (room.deadline != null) {
+      this.arm(room); // fired early (or the delay was clamped): wait again, no write, no broadcast
+    }
   }
 
   persist(room) {
@@ -184,7 +196,8 @@ export class GameService {
     clearTimeout(this.timers.get(room.code));
     this.timers.delete(room.code);
     if (!this.useTimers || room.deadline == null) return;
-    const wait = Math.max(0, room.deadline - this.now()) + 5;
+    // setTimeout overflows (and fires immediately) past 2^31-1 ms, so clamp and re-arm in advance().
+    const wait = Math.min(Math.max(0, room.deadline - this.now()) + 5, 2_147_483_647);
     const t = setTimeout(() => {
       try {
         this.advance(room.code);
@@ -205,9 +218,9 @@ export class GameService {
       }
     }
     this.mutate(code, (room) => {
+      E.markAvatar(room, pid, !!buf); // validates the player first, so a bad pid can't orphan a BLOB
       if (buf) this.db.saveAvatar(code, pid, buf);
       else this.db.deleteAvatar(code, pid);
-      E.markAvatar(room, pid, !!buf);
     });
   }
 
@@ -223,6 +236,7 @@ export class GameService {
       if (!room.players.some((p) => p.id === s.pid)) {
         // kicked (or otherwise removed): tell them, then hang up so they get no more state
         set.delete(s);
+        this.seen.delete(s.pid);
         s.send('kicked', {});
         s.close?.();
         continue;
@@ -239,9 +253,11 @@ export class GameService {
     this.touch(pid);
     this.broadcast(room); // presence changed: everyone learns about the new dot
     return () => {
-      this.subs.get(code)?.delete(sub);
-      this.touch(pid);
+      const set = this.subs.get(code);
+      set?.delete(sub);
+      if (set && set.size === 0) this.subs.delete(code);
       const r = this.getRoom(code);
+      if (r?.players.some((p) => p.id === pid)) this.touch(pid); // don't resurrect a kicked/purged player's entry
       if (r) this.broadcast(r);
     };
   }

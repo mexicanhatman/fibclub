@@ -191,6 +191,18 @@ describe('lobby actions', () => {
     expect(r.json.items).toHaveLength(3);
     expect(new Set(r.json.items).size).toBe(3);
   });
+
+  it('suggestions never contain spicy words once the host turns spicy off', async () => {
+    const { STARTS, ENDS } = await import('../src/words.js');
+    const spicy = [...STARTS, ...ENDS].filter((x) => x.s).map((x) => x.t);
+    const { code, host } = await room(2);
+    await host.post(`/api/rooms/${code}/settings`, { spicy: false });
+    for (let i = 0; i < 60; i++) {
+      for (const text of (await host.get(`/api/rooms/${code}/suggestions`)).json.items) {
+        expect(spicy.some((s) => text.includes(s))).toBe(false);
+      }
+    }
+  });
 });
 
 describe('avatars', () => {
@@ -198,10 +210,13 @@ describe('avatars', () => {
     const b = browser();
     const r = await b.post('/api/rooms', { name: 'Pic', avatar: fakeJpegUrl() });
     const { code, playerId } = r.json;
-    const img = await app.inject({ method: 'GET', url: `/avatar/${code}/${playerId}` });
+    const img = (await b.get(`/avatar/${code}/${playerId}`)).res;
     expect(img.statusCode).toBe(200);
     expect(img.headers['content-type']).toBe('image/jpeg');
     expect(img.headers['cache-control']).toContain('immutable');
+    expect(img.headers['cache-control']).toContain('private');
+    expect(img.headers['x-content-type-options']).toBe('nosniff');
+    expect(img.headers['content-security-policy']).toContain('sandbox');
     const s = (await b.get(`/api/rooms/${code}/state`)).json;
     expect(s.players[0]).toMatchObject({ hasAvatar: true, avatarV: 1 });
   });
@@ -210,12 +225,41 @@ describe('avatars', () => {
     const b = browser();
     expect((await b.post('/api/rooms', { name: 'Bad', avatar: 'data:image/png;base64,AAAA' })).status).toBe(400);
     const { json } = await b.post('/api/rooms', { name: 'Ok' });
-    expect((await app.inject({ url: `/avatar/${json.code}/${json.playerId}` })).statusCode).toBe(404);
+    expect((await b.get(`/avatar/${json.code}/${json.playerId}`)).status).toBe(404);
     await b.post(`/api/rooms/${json.code}/profile`, { avatar: fakeJpegUrl() });
     await b.post(`/api/rooms/${json.code}/profile`, { avatar: fakeJpegUrl(100, 100) });
     expect((await b.get(`/api/rooms/${json.code}/state`)).json.players[0].avatarV).toBe(2);
     await b.post(`/api/rooms/${json.code}/profile`, { avatar: null });
-    expect((await app.inject({ url: `/avatar/${json.code}/${json.playerId}` })).statusCode).toBe(404);
+    expect((await b.get(`/avatar/${json.code}/${json.playerId}`)).status).toBe(404);
+  });
+
+  it('photos are only served to people in the room', async () => {
+    const owner = browser();
+    const { json } = await owner.post('/api/rooms', { name: 'Pic', avatar: fakeJpegUrl() });
+    const url = `/avatar/${json.code}/${json.playerId}`;
+    expect((await browser().get(url)).status).toBe(401); // no cookie
+    const forged = browser();
+    forged.jar[`fc_${json.code}`] = 'nope';
+    expect((await forged.get(url)).status).toBe(401);
+    expect((await browser().get(`/avatar/ZZZZ/${json.playerId}`)).status).toBe(404);
+    const mate = browser();
+    await mate.post(`/api/rooms/${json.code}/join`, { name: 'Mate' });
+    expect((await mate.get(url)).status).toBe(200);
+  });
+
+  it('an invalid picture on create or join leaves no orphan room or ghost player behind', async () => {
+    const bad = 'data:image/jpeg;base64,AAAA';
+    expect((await browser().post('/api/rooms', { name: 'X', avatar: bad })).status).toBe(400);
+    expect(db.countRooms()).toBe(0);
+    const { code, host } = await room(1);
+    expect((await browser().post(`/api/rooms/${code}/join`, { name: 'Ghost', avatar: bad })).status).toBe(400);
+    expect((await host.get(`/api/rooms/${code}/state`)).json.players).toHaveLength(1);
+    expect(db.countRooms()).toBe(1);
+  });
+
+  it('every response carries X-Content-Type-Options: nosniff', async () => {
+    expect((await app.inject({ url: '/healthz' })).headers['x-content-type-options']).toBe('nosniff');
+    expect((await app.inject({ url: '/' })).headers['x-content-type-options']).toBe('nosniff');
   });
 });
 
@@ -224,6 +268,10 @@ describe('limits: rooms, players, photos, expiry', () => {
     expect(resolveConfig()).toMatchObject({ maxRooms: 5, roomTtlDays: 7 });
     expect(resolveConfig({ maxRooms: 2 }).maxRooms).toBe(2);
     expect(() => resolveConfig({ maxRooms: -1 })).toThrow();
+    expect(() => resolveConfig({ maxRooms: 0 })).toThrow(); // would refuse every room
+    expect(() => resolveConfig({ roomTtlDays: 0 })).toThrow(); // would purge live rooms
+    expect(() => resolveConfig({ maxPlayersPerRoom: 1 })).toThrow();
+    expect(resolveConfig({ maxAvatars: 0 }).maxAvatars).toBe(0); // photos off is legitimate
     expect(() => resolveConfig({ maxRooms: 'lots' })).toThrow();
   });
 
@@ -274,7 +322,7 @@ describe('limits: rooms, players, photos, expiry', () => {
   });
 
   it('honours the configured room cap and ttl', async () => {
-    await app.close(); service.stop();
+    service.stop(); await app.close();
     setup({ maxRooms: 1, roomTtlDays: 1 });
     expect((await browser().post('/api/rooms', { name: 'a' })).status).toBe(200);
     expect((await browser().post('/api/rooms', { name: 'b' })).status).toBe(503);
@@ -283,7 +331,7 @@ describe('limits: rooms, players, photos, expiry', () => {
   });
 
   it('caps stored photos: new photos are refused but the player still joins', async () => {
-    await app.close(); service.stop();
+    service.stop(); await app.close();
     setup({ maxAvatars: 2 });
     const a = browser();
     const { json } = await a.post('/api/rooms', { name: 'A', avatar: fakeJpegUrl() });
@@ -314,7 +362,7 @@ describe('limits: rooms, players, photos, expiry', () => {
   });
 
   it('caps players per room', async () => {
-    await app.close(); service.stop();
+    service.stop(); await app.close();
     setup({ maxPlayersPerRoom: 2 });
     const { code } = await room(2);
     expect((await browser().post(`/api/rooms/${code}/join`, { name: 'third' })).status).toBe(409);
@@ -407,12 +455,93 @@ describe('misc', () => {
     expect(r.headers['content-type']).toContain('text/html');
   });
   it('rate limits room creation when enabled', async () => {
-    await app.close(); service.stop();
+    service.stop(); await app.close();
     clock = 1; db = openDb(':memory:');
     service = new GameService({ db, config: { maxRooms: 1000 }, now: () => clock, timers: false });
     app = buildApp({ service, rateLimit: true });
     let last;
     for (let i = 0; i < 45; i++) last = await app.inject({ method: 'POST', url: '/api/rooms', payload: { name: 'x' } });
+    expect(last.statusCode).toBe(429);
+  });
+});
+
+describe('review follow-ups: host, skip, leave, proxy, scanning', () => {
+  async function started2() {
+    const { code, host, players } = await room(2);
+    await players[1].post(`/api/rooms/${code}/team`, { team: 'blue' });
+    await host.post(`/api/rooms/${code}/team`, { team: 'red' });
+    await host.post(`/api/rooms/${code}/start`);
+    for (const b of players) await b.post(`/api/rooms/${code}/statements`, { items: items('x') });
+    return { code, host, players };
+  }
+
+  it('a skip aimed at a phase that already moved on is ignored (no double skip)', async () => {
+    const { code, host } = await started2();
+    let s = (await host.get(`/api/rooms/${code}/state`)).json;
+    expect(s.phase).toBe('explain');
+    clock = s.deadline; // the timer expires...
+    expect((await host.post(`/api/rooms/${code}/skip`, { phase: 'explain' })).status).toBe(200); // ...just as the host taps
+    s = (await host.get(`/api/rooms/${code}/state`)).json;
+    expect(s.phase).toBe('question'); // moved once, not twice
+  });
+
+  it('claim-host: refused while the host is around, allowed once they are gone', async () => {
+    const { code, host, players } = await room(2);
+    expect((await players[1].post(`/api/rooms/${code}/claim-host`)).status).toBe(409);
+    // make the host look gone: no live stream and last seen long ago
+    service.stop();
+    service = new GameService({ db, now: () => clock, timers: false, presenceGraceMs: 30_000 });
+    await app.close();
+    app = buildApp({ service, rateLimit: false });
+    clock += 60_000;
+    expect((await players[1].get(`/api/rooms/${code}/state`)).status).toBe(200); // the guest is active, the host is not
+    expect((await players[1].post(`/api/rooms/${code}/claim-host`)).status).toBe(200);
+    const s = (await players[1].get(`/api/rooms/${code}/state`)).json;
+    expect(s.hostId).toBe(s.you);
+    expect((await players[1].post(`/api/rooms/${code}/settings`, { writeSecs: 30 })).status).toBe(200);
+    expect((await host.post(`/api/rooms/${code}/settings`, { writeSecs: 30 })).status).toBe(403);
+  });
+
+  it('leave clears the "last room" cookie so reloading / does not drag you back in', async () => {
+    const { host, code } = await room(1);
+    expect((await host.get('/api/me')).json.room).toBe(code);
+    const r = await host.post('/api/leave');
+    expect(r.res.cookies.find((c) => c.name === 'fc_last').value).toBe('');
+    host.jar.fc_last = ''; // the browser applies the cleared cookie
+    expect((await host.get('/api/me')).json.room).toBeNull();
+    // the per-room player cookie is kept, so rejoining by code still works
+    expect((await host.post(`/api/rooms/${code}/join`, {})).json.rejoined).toBe(true);
+  });
+
+  it('the last-room cookie is httpOnly; no cookie is readable by page scripts', async () => {
+    const r = await browser().post('/api/rooms', { name: 'x' });
+    for (const c of r.res.cookies) expect(c.httpOnly).toBe(true);
+  });
+
+  it('X-Forwarded-For cannot be used to dodge the room-creation limit by default', async () => {
+    service.stop(); await app.close();
+    service = new GameService({ db, config: { maxRooms: 1000 }, now: () => clock, timers: false });
+    app = buildApp({ service, rateLimit: true }); // trustProxy defaults to false
+    let last;
+    for (let i = 0; i < 15; i++) last = await app.inject({ method: 'POST', url: '/api/rooms', payload: { name: 'x' }, headers: { 'x-forwarded-for': `10.0.0.${i}` } });
+    expect(last.statusCode).toBe(429);
+  });
+
+  it('with a trusted proxy configured, forwarded addresses are honoured', async () => {
+    service.stop(); await app.close();
+    service = new GameService({ db, config: { maxRooms: 1000 }, now: () => clock, timers: false });
+    app = buildApp({ service, rateLimit: true, trustProxy: 'loopback' });
+    let last;
+    for (let i = 0; i < 15; i++) last = await app.inject({ method: 'POST', url: '/api/rooms', payload: { name: 'x' }, headers: { 'x-forwarded-for': `10.0.0.${i}` } });
+    expect(last.statusCode).toBe(200);
+  });
+
+  it('room codes cannot be scanned: repeated misses get throttled', async () => {
+    service.stop(); await app.close();
+    service = new GameService({ db, now: () => clock, timers: false });
+    app = buildApp({ service, rateLimit: true });
+    let last;
+    for (let i = 0; i < 70; i++) last = await app.inject({ method: 'GET', url: `/api/rooms/AB${String.fromCharCode(65 + (i % 26))}D/state` });
     expect(last.statusCode).toBe(429);
   });
 });

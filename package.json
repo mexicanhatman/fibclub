@@ -18,8 +18,7 @@
     "@fastify/cookie": "^11.1.6",
     "@fastify/static": "^11.0.0",
     "fastify": "^5.12.10",
-    "htm": "^3.1.1",
-    "preact": "^11.3.0"
+    "htm": "^3.1.1"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",
