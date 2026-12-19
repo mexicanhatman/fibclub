@@ -6,7 +6,7 @@ and a three-minute interrogation. Can the other team spot the porkies?
 ## Run it
 
 ```sh
-docker compose up -d --build     # http://localhost:3000, data in the fib-data volume
+docker compose up -d --build     # http://localhost:8090, data in the fib-data volume
 # or, without Docker (Node 22.13+):
 npm ci && npm start
 ```

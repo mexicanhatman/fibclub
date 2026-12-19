@@ -4,12 +4,13 @@ services:
     image: fib-club:latest
     restart: unless-stopped
     ports:
-      - "3000:3000"   # behind a proxy use "127.0.0.1:3000:3000" so it can't be bypassed
+      - "8090:3000"   # host port 8090 -> container 3000 (change the left number if it clashes)
     environment:
       # Set to 1 when serving over HTTPS (cookies get the Secure flag).
-      COOKIE_SECURE: "0"
-      # Behind a reverse proxy, name it so client IPs (and rate limits) are right, e.g. "loopback,uniquelocal".
-      # TRUST_PROXY: "uniquelocal"
+      COOKIE_SECURE: "1"
+      # Cloudflare tunnel (cloudflared) connects from a local/Docker address, so trust those
+      # to read the real player IP from X-Forwarded-For (room caps and rate limits are per IP).
+      TRUST_PROXY: "loopback,uniquelocal"
     volumes:
       # SQLite database, photos and (optional) config.json live here.
       - fib-data:/data
