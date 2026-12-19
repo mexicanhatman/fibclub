@@ -1,0 +1,6 @@
+{
+  "maxRooms": 5,
+  "roomTtlDays": 7,
+  "maxPlayersPerRoom": 20,
+  "maxAvatars": 100
+}

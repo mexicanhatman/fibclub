@@ -1,0 +1,82 @@
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+/** Thin SQLite store. Rooms are stored as JSON documents; avatars as BLOBs. */
+export function openDb(file = ':memory:') {
+  if (file !== ':memory:') mkdirSync(dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    CREATE TABLE IF NOT EXISTS rooms (
+      code       TEXT PRIMARY KEY,
+      data       TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS avatars (
+      room_code TEXT NOT NULL,
+      player_id TEXT NOT NULL,
+      jpeg      BLOB NOT NULL,
+      PRIMARY KEY (room_code, player_id)
+    );
+  `);
+
+  const q = {
+    get: db.prepare('SELECT data FROM rooms WHERE code = ?'),
+    put: db.prepare(
+      'INSERT INTO rooms (code, data, updated_at) VALUES (?, ?, ?) ON CONFLICT(code) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at',
+    ),
+    active: db.prepare('SELECT code, data FROM rooms'),
+    old: db.prepare('SELECT code FROM rooms WHERE updated_at < ?'),
+    delRoom: db.prepare('DELETE FROM rooms WHERE code = ?'),
+    delAvatars: db.prepare('DELETE FROM avatars WHERE room_code = ?'),
+    putAv: db.prepare(
+      'INSERT INTO avatars (room_code, player_id, jpeg) VALUES (?, ?, ?) ON CONFLICT(room_code, player_id) DO UPDATE SET jpeg = excluded.jpeg',
+    ),
+    getAv: db.prepare('SELECT jpeg FROM avatars WHERE room_code = ? AND player_id = ?'),
+    delAv: db.prepare('DELETE FROM avatars WHERE room_code = ? AND player_id = ?'),
+    countRooms: db.prepare('SELECT COUNT(*) AS n FROM rooms'),
+    countAv: db.prepare('SELECT COUNT(*) AS n FROM avatars'),
+    hasAv: db.prepare('SELECT 1 AS x FROM avatars WHERE room_code = ? AND player_id = ?'),
+  };
+
+  return {
+    raw: db,
+    loadRoom(code) {
+      const row = q.get.get(code);
+      return row ? JSON.parse(row.data) : null;
+    },
+    saveRoom(room, now) {
+      q.put.run(room.code, JSON.stringify(room), now);
+    },
+    /** Rooms that still have a running timer. */
+    timedRooms() {
+      return q.active.all().map((r) => JSON.parse(r.data)).filter((r) => r.deadline != null);
+    },
+    purgeOlderThan(cutoff) {
+      const codes = q.old.all(cutoff).map((r) => r.code);
+      for (const c of codes) {
+        q.delAvatars.run(c);
+        q.delRoom.run(c);
+      }
+      return codes;
+    },
+    saveAvatar(code, playerId, buf) {
+      q.putAv.run(code, playerId, buf);
+    },
+    getAvatar(code, playerId) {
+      const row = q.getAv.get(code, playerId);
+      return row ? Buffer.from(row.jpeg) : null;
+    },
+    deleteAvatar(code, playerId) {
+      q.delAv.run(code, playerId);
+    },
+    hasAvatar: (code, playerId) => !!q.hasAv.get(code, playerId),
+    countRooms: () => q.countRooms.get().n,
+    countAvatars: () => q.countAv.get().n,
+    close() {
+      db.close();
+    },
+  };
+}

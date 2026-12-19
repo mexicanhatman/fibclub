@@ -1,0 +1,32 @@
+import { readFileSync, existsSync } from 'node:fs';
+
+/** Server-side limits. Override any of them in a JSON file (CONFIG_PATH, default ./data/config.json). */
+export const DEFAULT_CONFIG = Object.freeze({
+  maxRooms: 5, // concurrent rooms; new rooms are refused beyond this
+  roomTtlDays: 7, // rooms (and their photos) untouched this long get deleted
+  maxPlayersPerRoom: 20,
+  maxAvatars: 100, // total photos stored across all rooms
+});
+
+export function loadConfig(path = process.env.CONFIG_PATH || './data/config.json') {
+  let user = {};
+  if (path && existsSync(path)) {
+    try {
+      user = JSON.parse(readFileSync(path, 'utf8'));
+    } catch (e) {
+      throw new Error(`Could not parse config file ${path}: ${e.message}`);
+    }
+  }
+  return resolveConfig(user);
+}
+
+export function resolveConfig(user = {}) {
+  const cfg = { ...DEFAULT_CONFIG };
+  for (const k of Object.keys(DEFAULT_CONFIG)) {
+    if (user[k] === undefined) continue;
+    const v = Number(user[k]);
+    if (!Number.isFinite(v) || v < 0) throw new Error(`Config "${k}" must be a non-negative number`);
+    cfg[k] = v;
+  }
+  return cfg;
+}

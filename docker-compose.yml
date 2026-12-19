@@ -1,0 +1,16 @@
+services:
+  fib-club:
+    build: .
+    image: fib-club:latest
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      # Set to 1 when serving over HTTPS (cookies get the Secure flag).
+      COOKIE_SECURE: "0"
+    volumes:
+      # SQLite database, photos and (optional) config.json live here.
+      - fib-data:/data
+
+volumes:
+  fib-data:
