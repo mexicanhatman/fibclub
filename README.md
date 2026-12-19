@@ -36,11 +36,15 @@ iOS Safari does not support vibration, so iPhones get sound and the flash only.
 ## Server limits (`/data/config.json`, optional)
 
 ```json
-{ "maxRooms": 5, "roomTtlDays": 7, "maxPlayersPerRoom": 20, "maxAvatars": 100 }
+{ "maxRooms": 5, "roomTtlDays": 7, "maxPlayersPerRoom": 20, "maxAvatars": 100, "maxRoomsPerIp": 2, "idleLobbyMinutes": 120 }
 ```
 
 - `maxRooms`: concurrent rooms. Past that, creating a room says "the server's full".
 - `roomTtlDays`: rooms untouched for this long are deleted, along with their photos.
+- `maxRoomsPerIp`: live rooms one address may host at once (a hash of the address is kept, never the address itself).
+  Behind a reverse proxy set `TRUST_PROXY`, otherwise everyone shares the proxy's address and hits this cap together.
+- `idleLobbyMinutes`: a lobby or finished game that nobody is connected to is deleted after this long, freeing its slot.
+  Rooms with anyone connected are never swept, and a game in progress is only subject to `roomTtlDays`.
 - `maxAvatars`: total stored photos. When full, people still join, just without a picture.
 
 Environment: `PORT`, `DB_PATH`, `CONFIG_PATH`, `COOKIE_SECURE=1` (behind HTTPS), `LOG_LEVEL`, and

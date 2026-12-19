@@ -14,7 +14,9 @@ const DAY = 86_400_000;
 function setup(config = {}) {
   clock = 1_700_000_000_000;
   db = openDb(':memory:');
-  service = new GameService({ db, config, now: () => clock, timers: false, presenceGraceMs: Infinity });
+  // most tests create many rooms from one address and sit in lobbies for days of fake time, so the per-IP cap
+  // and the idle-lobby expiry are lifted unless a test sets them
+  service = new GameService({ db, config: { maxRoomsPerIp: 1000, idleLobbyMinutes: 1e6, ...config }, now: () => clock, timers: false, presenceGraceMs: Infinity });
   app = buildApp({ service, rateLimit: false });
 }
 beforeEach(() => setup());
@@ -24,11 +26,11 @@ afterEach(async () => {
 });
 
 /** A little browser: keeps its own cookie jar. */
-function browser() {
+function browser(ip) {
   const jar = {};
   const cookieHeader = () => Object.entries(jar).map(([k, v]) => `${k}=${v}`).join('; ');
   const req = async (method, url, body) => {
-    const res = await app.inject({ method, url, payload: body, headers: { cookie: cookieHeader() } });
+    const res = await app.inject({ method, url, payload: body, headers: { cookie: cookieHeader() }, remoteAddress: ip });
     for (const c of res.cookies) jar[c.name] = c.value;
     let json = null;
     try { json = res.json(); } catch { /* not json */ }
@@ -457,7 +459,7 @@ describe('misc', () => {
   it('rate limits room creation when enabled', async () => {
     service.stop(); await app.close();
     clock = 1; db = openDb(':memory:');
-    service = new GameService({ db, config: { maxRooms: 1000 }, now: () => clock, timers: false });
+    service = new GameService({ db, config: { maxRooms: 1000, maxRoomsPerIp: 1000 }, now: () => clock, timers: false });
     app = buildApp({ service, rateLimit: true });
     let last;
     for (let i = 0; i < 45; i++) last = await app.inject({ method: 'POST', url: '/api/rooms', payload: { name: 'x' } });
@@ -520,7 +522,7 @@ describe('review follow-ups: host, skip, leave, proxy, scanning', () => {
 
   it('X-Forwarded-For cannot be used to dodge the room-creation limit by default', async () => {
     service.stop(); await app.close();
-    service = new GameService({ db, config: { maxRooms: 1000 }, now: () => clock, timers: false });
+    service = new GameService({ db, config: { maxRooms: 1000, maxRoomsPerIp: 1000 }, now: () => clock, timers: false });
     app = buildApp({ service, rateLimit: true }); // trustProxy defaults to false
     let last;
     for (let i = 0; i < 15; i++) last = await app.inject({ method: 'POST', url: '/api/rooms', payload: { name: 'x' }, headers: { 'x-forwarded-for': `10.0.0.${i}` } });
@@ -529,7 +531,7 @@ describe('review follow-ups: host, skip, leave, proxy, scanning', () => {
 
   it('with a trusted proxy configured, forwarded addresses are honoured', async () => {
     service.stop(); await app.close();
-    service = new GameService({ db, config: { maxRooms: 1000 }, now: () => clock, timers: false });
+    service = new GameService({ db, config: { maxRooms: 1000, maxRoomsPerIp: 1000 }, now: () => clock, timers: false });
     app = buildApp({ service, rateLimit: true, trustProxy: 'loopback' });
     let last;
     for (let i = 0; i < 15; i++) last = await app.inject({ method: 'POST', url: '/api/rooms', payload: { name: 'x' }, headers: { 'x-forwarded-for': `10.0.0.${i}` } });
@@ -543,5 +545,113 @@ describe('review follow-ups: host, skip, leave, proxy, scanning', () => {
     let last;
     for (let i = 0; i < 70; i++) last = await app.inject({ method: 'GET', url: `/api/rooms/AB${String.fromCharCode(65 + (i % 26))}D/state` });
     expect(last.statusCode).toBe(429);
+  });
+});
+
+describe('abuse caps: rooms per IP and idle lobbies', () => {
+  const MIN = 60_000;
+  const reset = async (config) => { service.stop(); await app.close(); setup(config); };
+
+  it('one address can hold only maxRoomsPerIp live rooms; others are unaffected', async () => {
+    await reset({ maxRoomsPerIp: 2 });
+    const a = '203.0.113.5', b = '203.0.113.6';
+    expect((await browser(a).post('/api/rooms', { name: 'one' })).status).toBe(200);
+    expect((await browser(a).post('/api/rooms', { name: 'two' })).status).toBe(200);
+    const third = await browser(a).post('/api/rooms', { name: 'three' });
+    expect(third.status).toBe(429);
+    expect(third.json.error).toBe('too_many_rooms');
+    expect(third.json.message).toMatch(/already have 2 room/);
+    expect(db.countRooms()).toBe(2);
+    expect((await browser(b).post('/api/rooms', { name: 'other person' })).status).toBe(200);
+  });
+
+  it('the per-IP cap frees up when the address\'s idle lobbies expire', async () => {
+    await reset({ maxRoomsPerIp: 1, idleLobbyMinutes: 120 });
+    const ip = '203.0.113.5';
+    expect((await browser(ip).post('/api/rooms', { name: 'one' })).status).toBe(200);
+    clock += 119 * MIN;
+    expect((await browser(ip).post('/api/rooms', { name: 'two' })).status).toBe(429);
+    clock += 2 * MIN;
+    expect((await browser(ip).post('/api/rooms', { name: 'two' })).status).toBe(200);
+    expect(db.countRooms()).toBe(1);
+  });
+
+  it('the global room cap also recovers from idle lobbies, not just week-old rooms', async () => {
+    await reset({ maxRooms: 2, idleLobbyMinutes: 30 });
+    await browser('1.1.1.1').post('/api/rooms', { name: 'a' });
+    await browser('1.1.1.2').post('/api/rooms', { name: 'b' });
+    expect((await browser('1.1.1.3').post('/api/rooms', { name: 'c' })).status).toBe(503);
+    clock += 31 * MIN;
+    expect((await browser('1.1.1.3').post('/api/rooms', { name: 'c' })).status).toBe(200);
+  });
+
+  it('activity keeps a lobby alive: joining resets the idle clock', async () => {
+    await reset({ idleLobbyMinutes: 60 });
+    const { code, host } = await room(1);
+    clock += 50 * MIN;
+    await browser().post(`/api/rooms/${code}/join`, { name: 'friend' });
+    clock += 50 * MIN; // 100 minutes since creation, 50 since the join
+    expect(service.purge()).toEqual([]);
+    expect((await host.get(`/api/rooms/${code}/state`)).status).toBe(200);
+    clock += 20 * MIN;
+    expect(service.purge()).toEqual([code]);
+  });
+
+  it('only lobbies and finished games are subject to the short expiry; a game in progress is not', async () => {
+    await reset({ idleLobbyMinutes: 10 });
+    const { code, host, players } = await room(2);
+    await players[1].post(`/api/rooms/${code}/team`, { team: 'blue' });
+    await host.post(`/api/rooms/${code}/team`, { team: 'red' });
+    await host.post(`/api/rooms/${code}/start`);
+    clock += 120 * MIN; // way past the idle limit, still well inside the 7 day limit
+    expect(service.purge()).toEqual([]);
+    expect(db.countRooms()).toBe(1);
+  });
+
+  it('a lobby somebody is connected to is never swept', async () => {
+    await reset({ idleLobbyMinutes: 10 });
+    const { code } = await room(1);
+    const off = service.subscribe(code, service.getRoom(code).players[0].id, () => {}, () => {});
+    clock += 500 * MIN;
+    expect(service.purge()).toEqual([]);
+    off();
+    expect(service.purge()).toEqual([code]);
+  });
+
+  it('stores only a short hash of the creator address, never the address', async () => {
+    await reset({});
+    const { json } = await browser('198.51.100.77').post('/api/rooms', { name: 'x' });
+    const row = db.raw.prepare('SELECT creator, data FROM rooms WHERE code = ?').get(json.code);
+    expect(row.creator).toMatch(/^[0-9a-f]{16}$/);
+    expect(row.data).not.toContain('198.51.100.77');
+    expect(row.creator).not.toContain('198');
+  });
+
+  it('upgrades a database made before these limits existed', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const file = join(mkdtempSync(join(tmpdir(), 'fib-old-')), 'old.db');
+    const old = new DatabaseSync(file);
+    old.exec("CREATE TABLE rooms (code TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE avatars (room_code TEXT NOT NULL, player_id TEXT NOT NULL, jpeg BLOB NOT NULL, PRIMARY KEY (room_code, player_id));");
+    old.prepare('INSERT INTO rooms VALUES (?, ?, ?)').run('OLDR', JSON.stringify({ code: 'OLDR', phase: 'lobby', players: [], deadline: null }), 1);
+    old.close();
+    const upgraded = openDb(file);
+    expect(upgraded.loadRoom('OLDR').code).toBe('OLDR');
+    upgraded.saveRoom({ code: 'NEWR', phase: 'lobby', players: [], deadline: null, creator: 'abc' }, 5);
+    expect(upgraded.countByCreator('abc')).toBe(1);
+    upgraded.close();
+  });
+
+  it('config knows the new limits and rejects nonsense', () => {
+    expect(resolveConfig()).toMatchObject({ maxRoomsPerIp: 2, idleLobbyMinutes: 120 });
+    expect(() => resolveConfig({ maxRoomsPerIp: 0 })).toThrow();
+    expect(() => resolveConfig({ idleLobbyMinutes: 0 })).toThrow();
+    expect(resolveConfig({ idleLobbyMinutes: 15 }).idleLobbyMinutes).toBe(15);
+  });
+
+  it('with no known address (internal callers) the per-IP cap does not apply', () => {
+    service.stop();
+    service = new GameService({ db: openDb(':memory:'), config: { maxRoomsPerIp: 1 }, now: () => clock, timers: false });
+    service.createRoom({ name: 'a' });
+    expect(() => service.createRoom({ name: 'b' })).not.toThrow();
   });
 });

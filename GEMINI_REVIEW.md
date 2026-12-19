@@ -281,6 +281,6 @@ Added (all in `test/` and `e2e/`):
 - **#6** Your alternative (grace period) would still end the phase early in your own scenario; waiting for everyone is simpler and safer, at the cost of a stall when someone leaves.
 
 ## Decisions for you (owner)
-1. **Room-slot DoS (#4):** with 5 rooms and no accounts, anyone can fill the server. Options: per-IP cap on live rooms (e.g. 1 or 2), a short TTL for lobbies nobody has started (e.g. 2 hours), or both. I did not pick one because it changes how the game feels for a household behind one IP.
+1. ~~**Room-slot DoS (#4)**~~ **Resolved, both caps added (owner's call):** `maxRoomsPerIp` (default 2) and `idleLobbyMinutes` (default 120, applies to lobbies and finished games nobody is connected to; swept every 10 minutes and on demand when a cap is hit). Only a 16-character hash of the creator's address is stored. Caveat: behind a reverse proxy set `TRUST_PROXY`, or everyone shares one address and one cap. 10 new tests.
 2. **Skipped/substituted turn notice:** show players a one-line "X was away, Y stepped in"?
 3. **iOS sound banner:** worth adding before a real party?

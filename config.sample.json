@@ -2,5 +2,7 @@
   "maxRooms": 5,
   "roomTtlDays": 7,
   "maxPlayersPerRoom": 20,
-  "maxAvatars": 100
+  "maxAvatars": 100,
+  "maxRoomsPerIp": 2,
+  "idleLobbyMinutes": 120
 }

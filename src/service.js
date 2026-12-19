@@ -35,7 +35,7 @@ export class GameService {
       this.arm(r);
     }
     if (this.useTimers) {
-      this.sweeper = setInterval(() => this.purge(), 3_600_000);
+      this.sweeper = setInterval(() => this.purge(), 600_000); // idle lobbies are short-lived, so sweep often
       this.sweeper.unref();
     }
   }
@@ -51,7 +51,9 @@ export class GameService {
   /** Delete rooms (and their photos) untouched for the configured TTL. Rooms people are connected to are kept. */
   purge() {
     const gone = [];
-    for (const c of this.db.expiredCodes(this.now() - this.roomTtlMs)) {
+    const idleMs = this.config.idleLobbyMinutes * 60_000;
+    const stale = new Set([...this.db.expiredCodes(this.now() - this.roomTtlMs), ...this.db.idleCodes(this.now() - idleMs)]);
+    for (const c of stale) {
       if (this.subs.get(c)?.size) continue; // someone is still watching: not abandoned
       const room = this.getRoom(c);
       for (const p of room?.players || []) this.seen.delete(p.id);
@@ -101,14 +103,30 @@ export class GameService {
     throw new E.EngineError('no_codes', 'Out of room codes, try again later.', 503);
   }
 
-  createRoom({ name }) {
-    if (this.db.countRooms() >= this.config.maxRooms) this.purge(); // free up expired ones first
-    if (this.db.countRooms() >= this.config.maxRooms) {
+  /** Only a short hash of the creator's address is kept: enough to count rooms per person, not to identify them. */
+  static creatorKey(ip) {
+    return ip ? createHash('sha256').update(String(ip)).digest('hex').slice(0, 16) : null;
+  }
+
+  createRoom({ name, creator }) {
+    const key = GameService.creatorKey(creator);
+    const full = () => this.db.countRooms() >= this.config.maxRooms;
+    const mine = () => (key ? this.db.countByCreator(key) : 0);
+    if (full() || mine() >= this.config.maxRoomsPerIp) this.purge(); // free up expired and idle ones first
+    if (key && mine() >= this.config.maxRoomsPerIp) {
+      throw new E.EngineError(
+        'too_many_rooms',
+        `You already have ${this.config.maxRoomsPerIp} room(s) open. Finish or leave one (idle lobbies close by themselves) before hosting another.`,
+        429,
+      );
+    }
+    if (full()) {
       throw new E.EngineError('server_full', "Sorry, the server's full right now: too many games are running. Try again later!", 503);
     }
     const token = newToken();
     const id = randomUUID().slice(0, 8);
     const room = E.newRoom({ code: this.newCode(), hostId: id, now: this.now() });
+    room.creator = key;
     E.addPlayer(room, { id, tokenHash: hashToken(token), name }, this.ctx(room));
     this.rooms.set(room.code, room);
     this.touch(id);

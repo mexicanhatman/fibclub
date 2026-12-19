@@ -110,7 +110,7 @@ export function buildApp({ service, logger = false, secureCookies = false, rateL
     const { name, avatar } = req.body || {};
     E.cleanName(name);
     const avatarBuf = parseAvatar(avatar); // a bad picture must not leave an orphan room behind
-    const { room, playerId, token } = service.createRoom({ name });
+    const { room, playerId, token } = service.createRoom({ name, creator: req.ip });
     const photoSkipped = softAvatar(room.code, playerId, avatarBuf);
     setSession(reply, room.code, token);
     return { code: room.code, playerId, photoSkipped };
