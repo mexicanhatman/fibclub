@@ -460,11 +460,13 @@ export function viewFor(room, pid, now, ctx, presence = () => true) {
       result: t.result || undefined,
     };
   }
+  const host = find(room, room.hostId);
   return {
     now,
     code: room.code,
     you: pid,
     hostId: room.hostId,
+    hostAway: !!(host && !c.isPresent(host)),
     settings: room.settings,
     phase: room.phase,
     deadline: room.deadline,

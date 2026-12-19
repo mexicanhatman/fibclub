@@ -359,8 +359,10 @@ describe('limits: rooms, players, photos, expiry', () => {
     const p = browser();
     const joined = await p.post(`/api/rooms/${json.code}/join`, { name: 'P', avatar: fakeJpegUrl() });
     expect(db.countAvatars()).toBe(1);
+    expect(service.seen.has(joined.json.playerId)).toBe(true);
     await host.post(`/api/rooms/${json.code}/kick`, { playerId: joined.json.playerId });
     expect(db.countAvatars()).toBe(0);
+    expect(service.seen.has(joined.json.playerId)).toBe(false);
   });
 
   it('caps players per room', async () => {

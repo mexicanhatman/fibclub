@@ -153,7 +153,14 @@ const skip = (phase) => run(async () => {
 
 function HostAway({ v }) {
   const host = playerOf(v, v.hostId);
-  if (!host || host.connected || v.hostId === v.you) return null;
+  const [waited, setWaited] = useState(false);
+  useEffect(() => {
+    setWaited(false);
+    if (!host || host.connected || v.hostAway || v.hostId === v.you) return;
+    const t = setTimeout(() => setWaited(true), 31_000);
+    return () => clearTimeout(t);
+  }, [v.hostId, host?.connected, v.hostAway, v.you]);
+  if (!host || host.connected || v.hostId === v.you || (!v.hostAway && !waited)) return null;
   return html`<div class="card yellow row" data-testid="host-away"><span class="grow"><b>${host.name}</b> seems to have wandered off.</span>
     <button class="small" data-testid="claim-host" onClick=${run(() => post('claim-host'))}>👑 Take over</button></div>`;
 }

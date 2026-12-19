@@ -611,6 +611,8 @@ describe('tie-break team choice', () => {
 describe('claiming the host role', () => {
   it('lets anyone take over only when the host has gone', () => {
     const { room } = lobby(['a', 'b', 'c']);
+    expect(E.viewFor(room, 'p1', 0, { isPresent: () => true }).hostAway).toBe(false);
+    expect(E.viewFor(room, 'p1', 0, { isPresent: (p) => p.id !== 'p0' }).hostAway).toBe(true);
     expect(() => E.claimHost(room, 'p1', { isPresent: () => true })).toThrow(/still around/);
     E.claimHost(room, 'p1', { isPresent: (p) => p.id !== 'p0' });
     expect(room.hostId).toBe('p1');

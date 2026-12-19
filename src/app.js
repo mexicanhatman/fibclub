@@ -174,8 +174,10 @@ export function buildApp({ service, logger = false, secureCookies = false, rateL
     req.raw.on('close', cleanup);
 
     write('retry: 1500\n\n');
+    if (closed) return;
     const pid = a.player.id;
     unsub = service.subscribe(a.room.code, pid, (event, data) => write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`), cleanup);
+    if (closed) return;
     hb = setInterval(() => {
       service.touch(pid);
       write(': hb\n\n');
@@ -213,6 +215,7 @@ export function buildApp({ service, logger = false, secureCookies = false, rateL
   app.post('/api/rooms/:code/kick', act(({ room, pid, body, now, ctx }) => {
     E.kick(room, pid, body.playerId, now, ctx);
     service.db.deleteAvatar(room.code, body.playerId);
+    service.seen.delete(body.playerId);
   }));
   app.post('/api/rooms/:code/skip', act(({ room, pid, now, ctx, body }) => E.hostSkip(room, pid, now, ctx, body.phase)));
   app.post('/api/rooms/:code/claim-host', act(({ room, pid, ctx }) => E.claimHost(room, pid, ctx)));
